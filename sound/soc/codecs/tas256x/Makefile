@@ -1,0 +1,1 @@
+obj-$(CONFIG_SND_SOC_TAS256X) += tas2562.o
