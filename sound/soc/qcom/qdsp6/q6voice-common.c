@@ -4,10 +4,13 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6voice-common.h"
 
 #define APRV2_IBASIC_CMD_DESTROY_SESSION	0x0001003C
+#define VSS_IVERSION_CMD_GET			0x00011378
+#define VSS_IVERSION_RSP_GET			0x00011379
 
 #define TIMEOUT_MS	300
 
@@ -18,6 +21,11 @@ struct q6voice_service {
 	/* Protect sessions array */
 	spinlock_t lock;
 	struct q6voice_session *sessions[Q6VOICE_PATH_COUNT];
+
+	wait_queue_head_t ver_wait;
+	bool ver_done;
+	bool ver_queried;
+	char cvd_version[32];
 };
 
 /* Protect q6voice_services */
@@ -40,6 +48,7 @@ int q6voice_common_probe(struct apr_device *adev, enum q6voice_service_type type
 	svc->adev = adev;
 	svc->type = type;
 	spin_lock_init(&svc->lock);
+	init_waitqueue_head(&svc->ver_wait);
 
 	dev_set_drvdata(dev, svc);
 
@@ -78,7 +87,7 @@ static void q6voice_session_free(struct kref *ref)
 
 static int q6voice_session_destroy(struct q6voice_session *s)
 {
-	struct apr_pkt cmd;
+	struct apr_pkt cmd = {};
 
 	cmd.hdr.pkt_size = APR_HDR_SIZE;
 	cmd.hdr.opcode = APRV2_IBASIC_CMD_DESTROY_SESSION;
@@ -102,6 +111,48 @@ void q6voice_session_release(struct q6voice_session *s)
 	kref_put(&s->refcount, q6voice_session_free);
 }
 EXPORT_SYMBOL_GPL(q6voice_session_release);
+
+int q6voice_common_query_cvd_version(enum q6voice_service_type type)
+{
+	struct q6voice_service *svc;
+	struct apr_pkt cmd = {};
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&q6voice_services_lock, flags);
+	svc = q6voice_services[type];
+	spin_unlock_irqrestore(&q6voice_services_lock, flags);
+	if (!svc)
+		return -ENODEV;
+
+	if (svc->ver_queried)
+		return 0;
+
+	svc->ver_done = false;
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.src_port = 0;
+	cmd.hdr.dest_port = 0;
+	cmd.hdr.token = 0;
+	cmd.hdr.opcode = VSS_IVERSION_CMD_GET;
+
+	ret = apr_send_pkt(svc->adev, &cmd);
+	if (ret < 0)
+		return ret;
+
+	ret = wait_event_timeout(svc->ver_wait, svc->ver_done,
+				 msecs_to_jiffies(TIMEOUT_MS));
+	svc->ver_queried = true;
+	if (!ret) {
+		dev_warn(&svc->adev->dev, "CVD version query timed out\n");
+		return -ETIMEDOUT;
+	}
+
+	dev_info(&svc->adev->dev, "CVD version: '%s'\n", svc->cvd_version);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_common_query_cvd_version);
 
 struct q6voice_session *
 q6voice_session_create(enum q6voice_service_type type,
@@ -167,11 +218,19 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
-	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
-		return; /* Not handled here */
+	if (data->hdr.opcode != APR_BASIC_RSP_RESULT) {
+		dev_info(s->dev, "event/rsp: opcode %#x src_port %#x dest_port %#x len %d\n",
+			 data->hdr.opcode, data->hdr.src_port,
+			 data->hdr.dest_port, data->payload_size);
+		if (data->payload && data->payload_size > 0)
+			print_hex_dump(KERN_INFO, "q6voice-evt: ", DUMP_PREFIX_NONE,
+				       16, 1, data->payload,
+				       min_t(int, data->payload_size, 32), true);
+		return;
+	}
 
-	dev_dbg(s->dev, "basic result: opcode %#x, status: %#x\n",
-		result->opcode, result->status);
+	dev_info(s->dev, "basic result: opcode %#x src_port %#x status %#x\n",
+		 result->opcode, data->hdr.src_port, result->status);
 
 	spin_lock_irqsave(&s->lock, flags);
 	if (result->opcode != s->expected_opcode) {
@@ -204,11 +263,24 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
 	struct q6voice_session *s;
 	unsigned long flags;
 
+	if (data->hdr.opcode == VSS_IVERSION_RSP_GET) {
+		size_t n = 0;
+
+		if (data->payload && data->payload_size > 0) {
+			n = min_t(size_t, data->payload_size, sizeof(v->cvd_version) - 1);
+			memcpy(v->cvd_version, data->payload, n);
+		}
+		v->cvd_version[n] = '\0';
+		v->ver_done = true;
+		wake_up(&v->ver_wait);
+		return 0;
+	}
+
 	dev_dbg(dev, "callback: %#x\n", data->hdr.opcode);
 
 	if (data->hdr.dest_port >= Q6VOICE_PATH_COUNT) {
-		dev_warn(dev, "callback() called for unhandled/invalid path: %d\n",
-			 data->hdr.dest_port);
+		dev_warn(dev, "callback() called for unhandled/invalid path: %d opcode %#x\n",
+			 data->hdr.dest_port, data->hdr.opcode);
 		return 0;
 	}
 
@@ -222,8 +294,9 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
 		q6voice_session_callback(s, data);
 		kref_put(&s->refcount, q6voice_session_free);
 	} else {
-		dev_warn(dev, "callback() called for inactive path: %d\n",
-			 data->hdr.dest_port);
+		dev_info(dev, "inactive path %d callback: opcode %#x src_port %#x len %d\n",
+			 data->hdr.dest_port, data->hdr.opcode,
+			 data->hdr.src_port, data->payload_size);
 	}
 
 	return 0;

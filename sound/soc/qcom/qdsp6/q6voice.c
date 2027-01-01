@@ -13,6 +13,10 @@
 #include "q6mvm.h"
 #include "q6voice-common.h"
 
+static bool send_cvs = true;
+module_param(send_cvs, bool, 0644);
+MODULE_PARM_DESC(send_cvs, "Create CVS passive control session alongside MVM");
+
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
@@ -36,12 +40,15 @@ struct q6voice {
 static int q6voice_path_start(struct q6voice_path *p)
 {
 	struct device *dev = p->v->dev;
-	struct q6voice_session *mvm, *cvp;
+	struct q6voice_session *mvm, *cvp, *cvs = NULL;
+	u16 tx_port_id = q6afe_get_port_id(p->tx_port);
+	u16 rx_port_id = q6afe_get_port_id(p->rx_port);
 	int ret;
 
-	dev_info(dev, "start path %d tx_port=%d(0x%x) rx_port=%d(0x%x)\n",
-		 p->type, p->tx_port, q6afe_get_port_id(p->tx_port),
-		 p->rx_port, q6afe_get_port_id(p->rx_port));
+	dev_info(dev, "start path %d tx_port=%d(%#x) rx_port=%d(%#x)\n",
+		 p->type, p->tx_port, tx_port_id, p->rx_port, rx_port_id);
+
+	q6mvm_query_cvd_version();
 
 	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
 	if (!mvm) {
@@ -51,15 +58,27 @@ static int q6voice_path_start(struct q6voice_path *p)
 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
 	}
 
+	cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	if (send_cvs && !cvs) {
+		cvs = q6cvs_session_create(p->type, q6mvm_get_session_name(p->type));
+		if (IS_ERR(cvs)) {
+			dev_warn(dev, "failed to create cvs passive session: %ld\n",
+				 PTR_ERR(cvs));
+			cvs = NULL;
+		} else {
+			p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+		}
+	}
+
 	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
 	if (!cvp) {
-		cvp = q6cvp_session_create(p->type,
-					   q6afe_get_port_id(p->tx_port),
-					   q6afe_get_port_id(p->rx_port));
+		cvp = q6cvp_session_create(p->type, tx_port_id, rx_port_id);
 		if (IS_ERR(cvp))
 			return PTR_ERR(cvp);
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	}
+
+	q6cvp_configure(cvp, tx_port_id, rx_port_id);
 
 	ret = q6cvp_enable(cvp, true);
 	if (ret) {
@@ -79,6 +98,8 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto start_err;
 	}
 
+	dev_info(dev, "path %d started OK (mvm_h=%#x cvs_h=%#x cvp_h=%#x)\n",
+		 p->type, mvm->handle, cvs ? cvs->handle : 0, cvp->handle);
 	return ret;
 
 start_err:
@@ -97,7 +118,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 
 	mutex_lock(&p->lock);
 	if (!p->runtime) {
-		p->runtime = kzalloc(sizeof(*p), GFP_KERNEL);
+		p->runtime = kzalloc(sizeof(*p->runtime), GFP_KERNEL);
 		if (!p->runtime) {
 			ret = -ENOMEM;
 			goto out;

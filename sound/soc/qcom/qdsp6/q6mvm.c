@@ -31,11 +31,6 @@ struct vss_imvm_cmd_set_policy_dual_control_cmd {
 #define VSS_IMVM_CMD_ATTACH_VOCPROC			0x0001123E
 #define VSS_IMVM_CMD_DETACH_VOCPROC			0x0001123F
 
-/*
- * Attach/detach a vocproc to the MVM.
- * The MVM will symmetrically connect/disconnect this vocproc
- * to/from all the streams currently attached to it.
- */
 struct vss_imvm_cmd_attach_vocproc_cmd {
 	struct apr_hdr hdr;
 
@@ -46,19 +41,30 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
 #define VSS_IMVM_CMD_START_VOICE			0x00011190
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
 
-static inline const char *q6mvm_session_name(enum q6voice_path_type path)
+static char *voice_session = "11C05000";
+module_param(voice_session, charp, 0644);
+MODULE_PARM_DESC(voice_session, "MVM/CVS passive control session name / VSID");
+
+const char *q6mvm_get_session_name(enum q6voice_path_type path)
 {
 	switch (path) {
 	case Q6VOICE_PATH_VOICE:
-		return "default modem voice";
+		return voice_session;
 	default:
 		return NULL;
 	}
 }
+EXPORT_SYMBOL_GPL(q6mvm_get_session_name);
+
+int q6mvm_query_cvd_version(void)
+{
+	return q6voice_common_query_cvd_version(Q6VOICE_SERVICE_MVM);
+}
+EXPORT_SYMBOL_GPL(q6mvm_query_cvd_version);
 
 static int q6mvm_set_dual_control(struct q6voice_session *mvm)
 {
-	struct vss_imvm_cmd_set_policy_dual_control_cmd cmd;
+	struct vss_imvm_cmd_set_policy_dual_control_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IMVM_CMD_SET_POLICY_DUAL_CONTROL;
@@ -78,9 +84,11 @@ struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
 
-	session_name = q6mvm_session_name(path);
+	session_name = q6mvm_get_session_name(path);
 	if (session_name)
 		strscpy(cmd.name, session_name, sizeof(cmd.name));
+
+	pr_info("q6mvm: creating passive control session '%s'\n", cmd.name);
 
 	mvm = q6voice_session_create(Q6VOICE_SERVICE_MVM, path, &cmd.hdr);
 	if (IS_ERR(mvm))
@@ -100,7 +108,7 @@ EXPORT_SYMBOL_GPL(q6mvm_session_create);
 int q6mvm_attach(struct q6voice_session *mvm, struct q6voice_session *cvp,
 		 bool state)
 {
-	struct vss_imvm_cmd_attach_vocproc_cmd cmd;
+	struct vss_imvm_cmd_attach_vocproc_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = state ? VSS_IMVM_CMD_ATTACH_VOCPROC : VSS_IMVM_CMD_DETACH_VOCPROC;
@@ -113,7 +121,7 @@ EXPORT_SYMBOL_GPL(q6mvm_attach);
 
 int q6mvm_start(struct q6voice_session *mvm, bool state)
 {
-	struct apr_pkt cmd;
+	struct apr_pkt cmd = {};
 
 	cmd.hdr.pkt_size = APR_HDR_SIZE;
 	cmd.hdr.opcode = state ? VSS_IMVM_CMD_START_VOICE : VSS_IMVM_CMD_STOP_VOICE;

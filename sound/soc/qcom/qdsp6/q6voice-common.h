@@ -35,6 +35,7 @@ void q6voice_common_remove(struct apr_device *adev);
 
 int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *data);
 int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr);
+int q6voice_common_query_cvd_version(enum q6voice_service_type type);
 
 struct q6voice_session *q6voice_session_create(enum q6voice_service_type type,
 					       enum q6voice_path_type path,

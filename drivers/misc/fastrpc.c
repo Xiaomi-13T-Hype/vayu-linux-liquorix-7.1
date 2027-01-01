@@ -20,6 +20,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <dt-bindings/firmware/qcom,scm.h>
 #include <uapi/misc/fastrpc.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/bits.h>
@@ -202,6 +203,7 @@ struct fastrpc_buf {
 	/* mmap support */
 	struct list_head node; /* list of user requested mmaps */
 	uintptr_t raddr;
+	u64 scm_src_mask;
 };
 
 struct fastrpc_dma_buf_attachment {
@@ -326,6 +328,15 @@ static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cct
  * Prepare the consolidated iova to send to DSP by prepending the SID
  * to smmu PA at the appropriate position
  */
+static bool sdsp_scm_assign = true;
+module_param(sdsp_scm_assign, bool, 0644);
+MODULE_PARM_DESC(sdsp_scm_assign, "Use SCM-assigned remote heap for SDSP/SLPI SENSORS_PD invoke buffers");
+
+static const struct qcom_scm_vmperm sdsp_vmperms_ssc[] = {
+	{ .vmid = QCOM_SCM_VMID_HLOS,   .perm = QCOM_SCM_PERM_RWX },
+	{ .vmid = QCOM_SCM_VMID_SSC_Q6, .perm = QCOM_SCM_PERM_RWX },
+};
+
 static inline u64 fastrpc_sid_offset(struct fastrpc_channel_ctx *cctx,
 				     struct fastrpc_session_ctx *sctx)
 {
@@ -422,8 +433,25 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
 {
-	dma_free_coherent(buf->dev, buf->size, buf->virt,
-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	dma_addr_t addr = fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr);
+
+	if (buf->scm_src_mask) {
+		u64 src = buf->scm_src_mask;
+		struct qcom_scm_vmperm dst = {
+			.vmid = QCOM_SCM_VMID_HLOS,
+			.perm = QCOM_SCM_PERM_RWX,
+		};
+		int ret = qcom_scm_assign_mem(addr, buf->size, &src, &dst, 1);
+
+		if (ret) {
+			dev_err(buf->dev, "sdsp scm_restore failed addr=%pad size=0x%llx src=0x%llx ret=%d\n",
+				&addr, buf->size, buf->scm_src_mask, ret);
+			kfree(buf);
+			return;
+		}
+		buf->scm_src_mask = 0;
+	}
+	dma_free_coherent(buf->dev, buf->size, buf->virt, addr);
 	kfree(buf);
 }
 
@@ -1052,12 +1080,31 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 	ctx->msg_sz = pkt_size;
 
-	if (ctx->fl->sctx->sid)
+	if (ctx->fl->sctx->sid &&
+	    !(sdsp_scm_assign && ctx->fl->cctx->domain_id == SDSP_DOMAIN_ID &&
+	      ctx->fl->pd == SENSORS_PD))
 		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	else
-		err = fastrpc_remote_heap_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
+		err = fastrpc_remote_heap_alloc(ctx->fl, dev,
+						(sdsp_scm_assign &&
+						 ctx->fl->cctx->domain_id == SDSP_DOMAIN_ID &&
+						 ctx->fl->pd == SENSORS_PD) ?
+						PAGE_ALIGN(pkt_size) : pkt_size,
+						&ctx->buf);
 	if (err)
 		return err;
+
+	if (sdsp_scm_assign && ctx->fl->cctx->domain_id == SDSP_DOMAIN_ID &&
+	    ctx->fl->pd == SENSORS_PD) {
+		u64 src = BIT(QCOM_SCM_VMID_HLOS);
+		int sret = qcom_scm_assign_mem(ctx->buf->dma_addr, ctx->buf->size,
+					       &src, sdsp_vmperms_ssc,
+					       ARRAY_SIZE(sdsp_vmperms_ssc));
+
+		if (sret)
+			return sret;
+		ctx->buf->scm_src_mask = src;
+	}
 
 	memset(ctx->buf->virt, 0, pkt_size);
 	rpra = ctx->buf->virt;
